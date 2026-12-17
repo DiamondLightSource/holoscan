@@ -22,6 +22,7 @@ class ControlOp(Operator):
                  publish_backend = None,
                  ptycho_accum = None,
                  ptycho_recon = None,
+                 scan_start_op = None,
                  scan_state: dict = None,
                  **kwargs):
         """
@@ -34,6 +35,7 @@ class ControlOp(Operator):
             publish_backend: Backend instance for publishing flush messages
             ptycho_accum: PtychoAccumulatorOp (for the scoped projection advance)
             ptycho_recon: PtychoReconstructionOp (for the scoped projection advance)
+            scan_start_op: STXM sink notified when a detector scan starts
             scan_state: shared holder whose current_projection is advanced at a
                 tomography projection boundary (PR3)
         """
@@ -44,6 +46,7 @@ class ControlOp(Operator):
         self.publish_backend = publish_backend
         self.ptycho_accum = ptycho_accum
         self.ptycho_recon = ptycho_recon
+        self.scan_start_op = scan_start_op
         self.scan_state = scan_state
         # True once a completion (recon_complete) flush has run and no new scan
         # has started since. Lets the scan-start flush skip when the buffers are
@@ -142,6 +145,8 @@ class ControlOp(Operator):
                     "Start-flush deferred for blocked transition — STXM-only flush now, ptycho waits for recon quiesce"
                 )
                 self._do_stxm_flush()
+                if self.scan_start_op is not None:
+                    self.scan_start_op.start_scan()
                 self._flushed = True
                 return
             if self._flushed:
@@ -149,6 +154,8 @@ class ControlOp(Operator):
                 self._flushed = False
             else:
                 self._do_full_flush()
+            if self.scan_start_op is not None:
+                self.scan_start_op.start_scan()
 
         else:
             self.logger.info(f"Received unknown message: {msg}")

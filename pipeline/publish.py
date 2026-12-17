@@ -15,6 +15,8 @@ import os
 import h5py
 import json
 import zmq
+import uuid
+import threading
 
 from holoscan.core import Operator, OperatorSpec, IOSpec, ConditionType
 
@@ -121,6 +123,8 @@ class SinkAndPublishOp(Operator):
         self.scan_state = scan_state
         self._projection = 0
         self._proj_frame_count = 0
+        self._outer_lock = threading.RLock()
+        self._reset_outer_summary()
 
         self.publish_folder = publish_folder
         self.publish_tensors = publish_tensors if publish_tensors is not None else []
@@ -212,6 +216,69 @@ class SinkAndPublishOp(Operator):
         self._written = False
         self._projection = 0
         self._proj_frame_count = 0
+        self._reset_outer_summary()
+
+    def _reset_outer_summary(self):
+        with self._outer_lock:
+            self._outer_scan_id = None
+            self._outer_series_id = None
+            self._outer_sum = 0.0
+            self._outer_count = 0
+            self._outer_projection = 0
+
+    def start_scan(self):
+        """Clear the visualiser's series when a new detector scan starts."""
+        with self._outer_lock:
+            self._reset_outer_summary()
+            self._outer_scan_id = uuid.uuid4().hex
+            if self.backend is not None:
+                self.backend.publish("stxm_scan", np.array(
+                    ["scan_flush", self._outer_scan_id, "", ""]
+                ))
+
+    def _publish_outer_summary(self, outer, series_id, frames_per_projection,
+                               series_finished=False):
+        with self._outer_lock:
+            self._update_outer_summary(outer, series_id, frames_per_projection,
+                                       series_finished)
+
+    def _update_outer_summary(self, outer, series_id, frames_per_projection,
+                              series_finished=False):
+        """Publish scan resets and completed projection means on one ordered topic.
+
+        Messages are string arrays: [event, scan ID, projection, mean].  A
+        scan_flush event precedes the first mean, including for reused series IDs.
+        """
+        if (self._outer_scan_id is None or
+                (self._outer_series_id is not None and series_id != self._outer_series_id)):
+            self.start_scan()
+        self._outer_series_id = series_id
+
+        values = np.asarray(outer).reshape(-1)
+        offset = 0
+        while offset < values.size:
+            remaining = (frames_per_projection - self._outer_count
+                         if frames_per_projection > 0 else values.size - offset)
+            batch = values[offset:offset + remaining]
+            self._outer_sum += float(np.sum(batch, dtype=np.float64))
+            self._outer_count += batch.size
+            offset += batch.size
+            if frames_per_projection > 0 and self._outer_count == frames_per_projection:
+                self._emit_outer_mean()
+
+        # If the projection size is unknown, the final partial batch is the
+        # only available indication that a single scan has ended.
+        if frames_per_projection <= 0 and series_finished and self._outer_count:
+            self._emit_outer_mean()
+
+    def _emit_outer_mean(self):
+        self.backend.publish("stxm_scan", np.array([
+            "outer_mean", self._outer_scan_id, str(self._outer_projection),
+            repr(self._outer_sum / self._outer_count),
+        ]))
+        self._outer_sum = 0.0
+        self._outer_count = 0
+        self._outer_projection += 1
     
     def _publish_stxm_flush(self):
         """Notify downstream consumers that the current STXM projection is done."""
@@ -266,6 +333,13 @@ class SinkAndPublishOp(Operator):
         for tensor_key, subject in self.tensor2subject.items():
             tensor = cp.asnumpy(data[tensor_key])
             self.backend.publish(subject, tensor)
+
+            if tensor_key == "outer":
+                scan_state = self.scan_state or {}
+                self._publish_outer_summary(
+                    tensor, series_id, int(scan_state.get("no_frames", 0) or 0),
+                    bool(self.metadata.get("series_finished", False)),
+                )
 
             # self.logger.info(f"Published {tensor_key} to {subject} with shape {tensor.shape}")
             if self.publish_folder is not None:

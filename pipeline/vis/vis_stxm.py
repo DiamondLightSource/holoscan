@@ -22,6 +22,16 @@ class SubscribeBackend:
         raise NotImplementedError
 
 
+class NatsArrayQueue:
+    """Decode the JSON-encoded arrays returned by the NATS subscriber."""
+
+    def __init__(self, queue):
+        self.queue = queue
+
+    def get(self, *args, **kwargs):
+        return np.asarray(json.loads(self.queue.get(*args, **kwargs)))
+
+
 class NatsSubscribeBackend(SubscribeBackend):
     """NATS subscription backend."""
 
@@ -29,9 +39,11 @@ class NatsSubscribeBackend(SubscribeBackend):
         sys.path.insert(0, str(Path(__file__).parent.parent))
         from nats_async import launch_nats_instance
         self.nats_inst = launch_nats_instance(host=host, subscribe_subjects=subjects)
+        self.queues = {subject: NatsArrayQueue(self.nats_inst.get_rxq(subject))
+                       for subject in subjects}
 
     def get_queue(self, subject: str) -> Queue:
-        return self.nats_inst.get_rxq(subject)
+        return self.queues[subject]
 
 
 class ZmqSubscribeBackend(SubscribeBackend):
@@ -84,13 +96,12 @@ class ZmqSubscribeBackend(SubscribeBackend):
 
 STXM_SUBJECTS = (
     "stxm_inner", "stxm_outer", "stxm_positions",
-    "stxm_position_ids", "stxm_intensity_ids", "stxm_flush",
+    "stxm_position_ids", "stxm_intensity_ids", "stxm_flush", "stxm_scan",
 )
 
 PTYCHO_SUBJECTS = (
     "ptycho_object_phase", "ptycho_object_amp",
     "ptycho_probe_phase", "ptycho_probe_amp", "ptycho_flush",
-    "ptycho_object_amp_mean", "ptycho_object_phase_mean",
 )
 
 
@@ -158,10 +169,8 @@ ptycho_dict = {
     "probe_phase": None,
     "probe_amp": None,
 }
-energy_amp_idx = []
-energy_amp_signal = []
-energy_phase_idx = []
-energy_phase_signal = []
+energy_points = {}
+energy_scan_id = None
 
 def receive_ptycho_data(sub_backend):
     global ptycho_dict
@@ -180,20 +189,6 @@ def receive_ptycho_data(sub_backend):
                 ptycho_dict[key] = arr
             except Empty:
                 pass
-
-        # Per-projection energy-scan summary points, published once per projection.
-        try:
-            proj, mean_amp = sub_backend.get_queue("ptycho_object_amp_mean").get(block=False)
-            energy_amp_idx.append(proj)
-            energy_amp_signal.append(mean_amp)
-        except Empty:
-            pass
-        try:
-            proj, mean_phase = sub_backend.get_queue("ptycho_object_phase_mean").get(block=False)
-            energy_phase_idx.append(proj)
-            energy_phase_signal.append(mean_phase)
-        except Empty:
-            pass
 
         try:
             sub_backend.get_queue("ptycho_flush").get(block=False)
@@ -348,8 +343,7 @@ def build_combined_figure_energy():
     ax_energy.set_xlabel("Projection")
     ax_energy.set_ylabel("Mean")
 
-    energy_line_amp, = ax_energy.plot([], [], 'o-', color='cyan', label="Object Amplitude")
-    # energy_line_phase, = ax_energy.plot([], [], 'o-', color='magenta', label="Object Phase")
+    energy_line_outer, = ax_energy.plot([], [], 'o-', color='cyan', label="STXM Outer mean")
     ax_energy.legend(loc='upper right', fontsize=7)
 
     placeholder = np.zeros((64, 64)) * np.nan
@@ -365,7 +359,7 @@ def build_combined_figure_energy():
         fig.colorbar(im, ax=ax) #, fraction=0.046, pad=0.04)
         ptycho_ims[key] = im
 
-    return fig, ax_stxm_outer, ax_stxm_inner, ptycho_ims, ax_energy, energy_line_amp#, energy_line_phase
+    return fig, ax_stxm_outer, ax_stxm_inner, ptycho_ims, ax_energy, energy_line_outer
 
 
 # ===================== Combined animation =====================
@@ -373,11 +367,30 @@ def build_combined_figure_energy():
 _stxm_n_prev = 0
 
 
+def receive_scan_events(queue):
+    """Apply ordered scan reset and per-projection summary events."""
+    global energy_scan_id
+    while True:
+        try:
+            event, scan_id, projection, mean = queue.get(block=False)
+        except Empty:
+            break
+        if event == "scan_flush":
+            energy_points.clear()
+            energy_scan_id = scan_id
+        elif event == "outer_mean":
+            if scan_id != energy_scan_id:
+                # Also recover when a subscriber missed the scan-start signal.
+                energy_points.clear()
+                energy_scan_id = scan_id
+            energy_points[int(projection)] = float(mean)
+
 
 def animate_combined(i):
     global stxm_dict, ptycho_dict, _stxm_n_prev
-    global ax_stxm_outer, ax_stxm_inner, ptycho_ims, ax_energy, energy_line_amp, reset_limits, plot_batch #energy_line_phase
-    global energy_amp_idx, energy_amp_signal, energy_phase_idx, energy_phase_signal
+    global ax_stxm_outer, ax_stxm_inner, ptycho_ims, ax_energy, energy_line_outer, reset_limits, plot_batch
+
+    receive_scan_events(sub_backend.get_queue("stxm_scan"))
 
     # ---- STXM panels ----
     fields = ("inner", "outer", "positions", "position_ids", "intensity_ids")
@@ -414,11 +427,12 @@ def animate_combined(i):
             im.set_clim(vmin=0.15, #np.nanpercentile(arr, 2),
                         vmax=1.65 )#np.nanpercentile(arr, 98))
 
-    if energy_amp_idx: # or energy_phase_idx:
-        energy_line_amp.set_data(energy_amp_idx, energy_amp_signal)
-        # energy_line_phase.set_data(energy_phase_idx, energy_phase_signal)
-        ax_energy.relim()
-        ax_energy.autoscale_view()
+    if energy_line_outer is not None:
+        projections = sorted(energy_points)
+        energy_line_outer.set_data(projections, [energy_points[p] for p in projections])
+        if projections:
+            ax_energy.relim()
+            ax_energy.autoscale_view()
 
 
 # ===================== Main =====================
@@ -433,6 +447,8 @@ if __name__ == "__main__":
                              "'tcp://localhost:6020' for ZMQ)")
     parser.add_argument("--plot_batch", type=int, default=None,
                         help="STXM plot batch size")
+    parser.add_argument("--layout", choices=("normal", "reduced", "energy"),
+                        default="energy", help="Figure layout (default: energy)")
     parser.add_argument("--xmin", type=float, default=None)
     parser.add_argument("--xmax", type=float, default=None)
     parser.add_argument("--ymin", type=float, default=None)
@@ -454,12 +470,13 @@ if __name__ == "__main__":
     threading.Thread(target=receive_stxm_data, args=(sub_backend,), daemon=True).start()
     threading.Thread(target=receive_ptycho_data, args=(sub_backend,), daemon=True).start()
 
-    flag = "energy" # reduced, normal, energy
+    flag = args.layout
+    ax_energy = energy_line_outer = None
 
     if flag=='reduced':
         fig, ax_stxm_outer, ax_stxm_inner, ptycho_ims = build_combined_figure_reduced()
     elif flag=='energy':
-        fig, ax_stxm_outer, ax_stxm_inner, ptycho_ims, ax_energy, energy_line_amp = build_combined_figure_energy() #energy_line_phase
+        fig, ax_stxm_outer, ax_stxm_inner, ptycho_ims, ax_energy, energy_line_outer = build_combined_figure_energy()
     else:
         fig, ax_stxm_outer, ax_stxm_inner, ptycho_ims = build_combined_figure()
 

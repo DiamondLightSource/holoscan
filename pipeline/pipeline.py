@@ -205,6 +205,7 @@ class StxmApp(Application):
                                publish_backend=publish_backend,
                                ptycho_accum=ptycho_accum,
                                ptycho_recon=ptycho_recon,
+                               scan_start_op=sink_and_publish_op,
                                scan_state=self.scan_state,
                                name="control_op")
 
