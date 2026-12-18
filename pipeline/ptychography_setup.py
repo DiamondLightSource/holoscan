@@ -344,6 +344,32 @@ def init_ptycho_state(ptycho_cfg: dict, scan_state: dict = None) -> dict:
     window_iterations = int(ptycho_cfg.get("window_iterations", 2))
     sliding_window_flag = bool(ptycho_cfg.get("sliding_window_enabled", True))
     sliding_window_enabled = sliding_window_flag and window_size < capacity
+
+    # Reset-per-refresh strategy: fresh object + probe every refresh over all
+    # frames received so far. Takes precedence over sliding-window scheduling.
+    reset_per_refresh_enabled = bool(ptycho_cfg.get("reset_per_refresh_enabled", False))
+    reset_final_passes = int(ptycho_cfg.get("reset_final_passes", 2))
+    if reset_final_passes not in (1, 2):
+        raise ValueError(
+            f"ptychography.reset_final_passes must be 1 or 2, got {reset_final_passes}"
+        )
+    if reset_per_refresh_enabled:
+        if sliding_window_enabled:
+            logger.warning(
+                "reset_per_refresh_enabled overrides sliding_window_enabled; "
+                "sliding-window scheduling is disabled"
+            )
+        sliding_window_enabled = False
+        logger.info(
+            "Reset-per-refresh reconstruction ENABLED (final_passes=%d)",
+            reset_final_passes,
+        )
+        for name in ("probe_start", "object_start"):
+            if int(getattr(pty_params, name, 1)) > 1:
+                logger.warning(
+                    "pty_params.%s=%s > 1: that update is skipped in early passes of "
+                    "every refresh", name, getattr(pty_params, name),
+                )
     logger.info(
         "Sliding-window fair iteration: %s (window_size=%d, window_overlap=%d, "
         "window_step=%d, window_iterations=%d, capacity=%d)",
@@ -406,6 +432,8 @@ def init_ptycho_state(ptycho_cfg: dict, scan_state: dict = None) -> dict:
         "window_step": window_step,
         "window_iterations": window_iterations,
         "sliding_window_enabled": sliding_window_enabled,
+        "reset_per_refresh_enabled": reset_per_refresh_enabled,
+        "reset_final_passes": reset_final_passes,
         "window_start": [0] * NUM_BUFFERS,
         "window_end": [0] * NUM_BUFFERS,
         "window_iteration": [0] * NUM_BUFFERS,

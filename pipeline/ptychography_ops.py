@@ -500,6 +500,8 @@ class PtychoReconstructionOp(Operator):
         self._obj_initial = None
         self._probe_initial = None
         self._flux_initial = None
+        # Fill level of the last reset-per-refresh snapshot; 0 means none yet.
+        self._last_refresh_n = 0
         self.logger = logging.getLogger(
             kwargs.get("name", "PtychoReconstructionOp")
         )
@@ -525,6 +527,7 @@ class PtychoReconstructionOp(Operator):
         self.all_data_arrived = False
         self.post_stream_count = 0
         self._completed = False
+        self._last_refresh_n = 0
         if self.initialized_gpu:
             pty_model = self.ptycho_state["pty_model"]
             pty_model.obj.array_global[:] = self._obj_initial
@@ -609,6 +612,7 @@ class PtychoReconstructionOp(Operator):
         self.all_data_arrived = False
         self.post_stream_count = 0
         self._completed = False
+        self._last_refresh_n = 0
         # Reset the shared ping-pong (PR4) too, so this op immediately sees "no
         # data" and won't re-process the just-finished scan before the
         # accumulator's own (deferred) flush zeros the buffers. Idempotent with the
@@ -734,6 +738,7 @@ class PtychoReconstructionOp(Operator):
         self.all_data_arrived = False
         self.post_stream_count = 0
         self._completed = False
+        self._last_refresh_n = 0
         self.logger.info("Recon reset for new scan geometry")
 
     def compute(self, op_input, op_output, context):
@@ -780,6 +785,12 @@ class PtychoReconstructionOp(Operator):
             n_filled = self.ptycho_state["filled_until"][r]
 
         if n_filled == 0:
+            return
+
+        if self.ptycho_state.get("reset_per_refresh_enabled", False):
+            self._compute_reset_per_refresh(
+                op_output, scan_state, r, n_filled, no_frames, num_projections
+            )
             return
 
         # ITER_TIMING instrumentation (per-iteration timing diagnostic; INFO level,
@@ -1069,6 +1080,180 @@ class PtychoReconstructionOp(Operator):
 
         if not projection_advanced:
             self.current_iteration += 1
+
+    # ------------------------------------------------------------------
+    # Reset-per-refresh strategy
+
+    def _reset_for_refresh(self):
+        """Restore the pristine object and probe so a refresh carries no history."""
+        pty_model = self.ptycho_state["pty_model"]
+        pty_model.obj.array_global[:] = self._obj_initial
+        pty_model.obj.array_global_old[:] = self._obj_initial
+        pty_model.obj.array_global_kernel[:] = self._obj_kernel_initial
+        pty_model.obj.array_global_kernel_old[:] = self._obj_kernel_initial
+        pty_model.probe.array_states[:] = self._probe_initial
+        pty_model.source.flux = self._flux_initial
+
+    def _normalize_probe_to_flux(self, r, n_filled):
+        """Flux handling of the legacy iteration 0, with the mean done on the GPU."""
+        pty_data = self.ptycho_state["pty_data"]
+        pty_model = self.ptycho_state["pty_model"]
+        if pty_model.source.flux == -2:
+            return
+        if pty_model.source.flux < 0:
+            total = cp.sum(
+                self.ptycho_state["raw_gpu"][r][:n_filled], axis=0, dtype=cp.float64
+            )
+            good = cp.asarray(pty_data.dp == 1)
+            pty_model.source.flux = float(cp.sum(total[good]) / n_filled)
+        for trial_idx in range(pty_model.scan.tris_n):
+            pty_model.probe.array_states[:, :, :, :, trial_idx, :, :] = setPower(
+                pty_model.probe.array_states[:, :, :, :, trial_idx, :, :],
+                pty_model.source.flux,
+            )
+
+    def _compute_reset_per_refresh(
+        self, op_output, scan_state, r, n_filled, no_frames, num_projections
+    ):
+        """One refresh: reset object+probe, then run PIE over frames [0, n_filled).
+
+        A partial snapshot gets one pass; a full projection gets
+        ``reset_final_passes`` consecutive passes from a single reset.
+        """
+        if n_filled <= self._last_refresh_n:
+            return
+        self._last_refresh_n = n_filled
+
+        t_start = time.perf_counter()
+        is_final = n_filled >= no_frames
+        if is_final:
+            self.all_data_arrived = True
+        n_passes = int(self.ptycho_state["reset_final_passes"]) if is_final else 1
+
+        if not self.initialized_gpu:
+            self._init_gpu()
+            self.initialized_gpu = True
+
+        pty_data = self.ptycho_state["pty_data"]
+        pty_model = self.ptycho_state["pty_model"]
+        pty_params = self.ptycho_state["pty_params"]
+        positions_full = self.ptycho_state["positions_full"][r]
+        tilts_full = self.ptycho_state["tilts_full"][r]
+
+        pty_model.scan.positions = positions_full[:, :, :n_filled]
+        pty_model.scan.tilts = tilts_full[:, :, :n_filled]
+        pty_data.raw_expanded = self.ptycho_state["raw_gpu"][r][:n_filled][
+            cp.newaxis, :, :, :
+        ]
+
+        obj_h = int(pty_model.obj.sz_glo[-2])
+        obj_w = int(pty_model.obj.sz_glo[-1])
+        half_h = int(pty_model.probe.array_states.shape[-2]) // 2
+        half_w = int(pty_model.probe.array_states.shape[-1]) // 2
+        pos_y = pty_model.scan.positions[0, 0, :]
+        pos_x = pty_model.scan.positions[0, 1, :]
+        valid_mask = (
+            (pos_y >= half_h) & (pos_y + half_h <= obj_h)
+            & (pos_x >= half_w) & (pos_x + half_w <= obj_w)
+        )
+        valid_ids = cp.where(valid_mask)[0].astype(cp.int32)
+
+        if valid_ids.size == 0:
+            self.logger.error(
+                "Refresh: no valid positions (0/%d in object bounds), skipping",
+                n_filled,
+            )
+            pty_model.scan.positions = positions_full
+            pty_model.scan.tilts = tilts_full
+            return
+        if valid_ids.size < n_filled:
+            self.logger.warning(
+                "Refresh %d: %d/%d positions OUT OF BOUNDS — check R config",
+                self.current_iteration, n_filled - int(valid_ids.size), n_filled,
+            )
+
+        # scan.original must match the prefix length used for scan.positions.
+        pty_model.scan.original = cp.copy(pty_model.scan.positions)
+        pty_params.frame_IDs = cp.asnumpy(valid_ids)
+
+        self._reset_for_refresh()
+        self._normalize_probe_to_flux(r, n_filled)
+
+        recon_data = None
+        for pass_idx in range(n_passes):
+            pty_params.current_iteration = cp.asarray(
+                min(pass_idx, self.total_iterations - 1), dtype=cp.int32
+            )
+            recon_data = ptyrex.reconstruct.core.recon_processing.reconstruction_data(
+                pty_data, pty_model, pty_params
+            )
+            if _USE_PROFILING_UPDATE:
+                update_subset_profiling(
+                    pty_data, valid_ids, pty_model, pty_params, recon_data
+                )
+            else:
+                update_subset(pty_data, valid_ids, pty_model, pty_params, recon_data)
+            combine_subsets_stream(pty_model, pty_params, recon_data)
+        t_pie = time.perf_counter()
+
+        pty_model.scan.positions = positions_full
+        pty_model.scan.tilts = tilts_full
+
+        refresh_idx = self.current_iteration
+        if refresh_idx % self.housekeeping_interval == 0 or is_final:
+            from_device(pty_model, pty_params)
+            setup.after_iteration(pty_data, pty_model, pty_params, pty_plot=None)
+            to_device(pty_model, pty_params, recon_data)
+        t_hk = time.perf_counter()
+
+        if refresh_idx % self.publish_interval == 0 or is_final:
+            obj_2d = np.squeeze(cp.asnumpy(pty_model.obj.array_global))
+            probe_2d = np.squeeze(cp.asnumpy(pty_model.probe.array_states))
+            op_output.emit({
+                "object_phase": np.angle(obj_2d).astype(np.float32),
+                "object_amp": np.abs(obj_2d).astype(np.float32),
+                "probe_phase": np.angle(probe_2d).astype(np.float32),
+                "probe_amp": np.abs(probe_2d).astype(np.float32),
+                "iteration": refresh_idx,
+                "geometry": np.array([
+                    scan_state.get("npoints_h", 0),
+                    scan_state.get("npoints_v", 0),
+                    scan_state.get("step_size_h", 0.0),
+                    scan_state.get("step_size_v", 0.0),
+                ], dtype=np.float32),
+            }, "output")
+
+        # Incremented before completion so _flip_read's reset to 0 persists.
+        self.current_iteration += 1
+        if is_final:
+            self._complete_projection(op_output, scan_state, num_projections)
+
+        t_end = time.perf_counter()
+        self.logger.info(
+            "REFRESH_TIMING refresh=%d n_filled=%d valid=%d passes=%d "
+            "total_ms=%.1f pie_ms=%.1f hk_ms=%.1f pub_ms=%.1f",
+            refresh_idx, n_filled, int(valid_ids.size), n_passes,
+            (t_end - t_start) * 1e3, (t_pie - t_start) * 1e3,
+            (t_hk - t_pie) * 1e3, (t_end - t_hk) * 1e3,
+        )
+
+    def _complete_projection(self, op_output, scan_state, num_projections):
+        """Save the finished projection, then end the scan or flip to the next buffer."""
+        self._completed = True
+        self._save_projection_file()
+        current_proj = int(scan_state.get("current_projection", 0))
+        if num_projections > 1 and current_proj < num_projections - 1:
+            self._flip_read(scan_state)
+            self.logger.info(
+                "Projection %d/%d complete — flipped read buffer to %d",
+                current_proj, num_projections, self.ptycho_state["read_idx"],
+            )
+        else:
+            op_output.emit("recon_complete", "complete")
+            self.logger.info(
+                "Reconstruction complete (projection %d/%d)",
+                current_proj, num_projections,
+            )
 
     # ------------------------------------------------------------------
 

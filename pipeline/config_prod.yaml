@@ -71,4 +71,8 @@ ptychography:
   # window_overlap defaults to window_size // 2 if omitted (window_step == overlap).
   # window_overlap: 256
   window_iterations: 2     # recommended 1-2 for throughput; fully user-configurable
+  # Reset-per-refresh: every refresh resets object+probe and runs one PIE pass over all frames
+  # received so far; a full projection gets reset_final_passes (1 or 2). Overrides sliding window.
+  reset_per_refresh_enabled: false
+  reset_final_passes: 2
 
